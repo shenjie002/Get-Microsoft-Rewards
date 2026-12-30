@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Get Microsoft Rewards (修复/增强版)
 // @namespace    https://github.com/Muverix/Get-Microsoft-Rewards
-// @version      1.0.21
+// @version      1.0.24
 // @description  微软 Rewards 自动助手：集成本地自动搜索、每日活动与自动签到。基于原脚本二次开发，在 Gemini AI 辅助下优化多区域兼容与卡片过滤逻辑。
 // @author       Muverix
 // @license      MIT
@@ -139,7 +139,6 @@
         // 新增：搜索进度和暂停状态
         searchCount: 0,           // 当前搜索计数（用于暂停判断）
         isPaused: false,          // 是否处于暂停状态
-        pauseEndTime: 0,          // 暂停结束时间戳
         countdownStartTime: 0,    // 倒计时开始时间（精确计时）
         countdownDuration: 0,     // 倒计时总时长
         manualPaused: false,      // 手动暂停
@@ -154,6 +153,7 @@
     let accountScope = null;
     let accountBlocked = false;
     let identityCheck = null;
+    let identityRetrying = false;
     let identitySource = null;
     let cookieIdentityUrl = null;
     const identityCookieUrls = ['https://rewards.bing.com/'];
@@ -256,17 +256,42 @@
         return null;
     }
 
-    async function fetchIdentityHtml() {
+    const IDENTITY_DASHBOARD_URL = 'https://rewards.bing.com/dashboard';
+
+    function requestIdentityHtml() {
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: 'GET',
-                url: `https://rewards.bing.com/dashboard?mr_identity=${Date.now()}`,
+                url: IDENTITY_DASHBOARD_URL,
+                headers: { 'Cache-Control': 'no-cache' },
                 timeout: 15000,
-                onload: r => r.status === 200 ? resolve(r.responseText) : reject(new Error(`身份检查 HTTP ${r.status}`)),
+                onload: r => {
+                    if (r.status === 200) resolve(r.responseText);
+                    else reject(Object.assign(new Error(`身份检查 HTTP ${r.status}`), { status: r.status }));
+                },
                 onerror: () => reject(new Error('无法连接 Rewards 身份检查页面')),
                 ontimeout: () => reject(new Error('Rewards 身份检查超时'))
             });
         });
+    }
+
+    const isIdentityServerError = err => err?.status >= 500 && err.status < 600;
+
+    async function fetchIdentityHtml() {
+        const retryDelays = [1000, 3000, 8000];
+        for (let attempt = 0; ; attempt++) {
+            if (accountBlocked) throw new Error('登录会话已失效，请刷新页面');
+            try {
+                return await requestIdentityHtml();
+            } catch (e) {
+                if (accountBlocked || !isIdentityServerError(e) || attempt >= retryDelays.length) throw e;
+                if (attempt === 0) {
+                    identityRetrying = true;
+                    log(`⏳ ${e.message}，暂停后续提交，正在重试身份检查`);
+                }
+                await new Promise(resolve => setTimeout(resolve, retryDelays[attempt]));
+            }
+        }
     }
 
     async function readAccountScope() {
@@ -286,7 +311,7 @@
                     throw new Error('新版 Rewards 身份数据已消失，请刷新并检查登录');
                 } else if (identity) identitySource = 'dashboard';
             } catch (e) {
-                if (flightSnapshot || identitySource === 'dashboard' || identitySource === 'flight') throw e;
+                if (accountBlocked || isIdentityServerError(e) || flightSnapshot || identitySource === 'dashboard' || identitySource === 'flight') throw e;
             }
             if (identitySource === 'dashboard' && !identity) throw new Error('仪表板未返回账号身份，请确认 Rewards 已登录');
         }
@@ -335,7 +360,7 @@
     }
 
     async function showIdentityDiagnostics() {
-        const report = { version: '1.0.21', cookieApi: typeof GM_cookie };
+        const report = { version: '1.0.24', cookieApi: typeof GM_cookie };
         report.currentPage = {
             host: location.hostname,
             isDashboardPath: location.pathname === '/dashboard',
@@ -366,7 +391,8 @@
             report.cookieIdentitySite = cookieIdentityUrl;
             report.page = await new Promise(resolve => {
                 GM_xmlhttpRequest({
-                    method: 'GET', url: 'https://rewards.bing.com/dashboard', timeout: 15000,
+                    method: 'GET', url: IDENTITY_DASHBOARD_URL, timeout: 15000,
+                    headers: { 'Cache-Control': 'no-cache' },
                     onload: r => {
                         const data = parseDashboard(r.responseText || '');
                         const keys = obj => obj && typeof obj === 'object' ? Object.keys(obj).slice(0, 60) : [];
@@ -409,7 +435,7 @@
         nodes.points.textContent = '-';
         nodes.pc.textContent = '-';
         nodes.read.textContent = '-';
-        nodes.signStatus.textContent = '账号已变化';
+        nodes.signStatus.textContent = '已停用';
         nodes.level.textContent = '-';
         nodes.pcBar.style.width = '0%';
         nodes.readBar.style.width = '0%';
@@ -424,10 +450,8 @@
             nodes.account.textContent = '新版 Rewards · 只读（身份未验证）';
             nodes.points.textContent = flightSnapshot.balance === null ? '-' : String(flightSnapshot.balance);
             nodes.level.textContent = flightSnapshot.level === null ? '-' : String(flightSnapshot.level);
-            nodes.signStatus.textContent = '未适配';
-            nodes.valPromo.textContent = '-';
             const detail = document.createElement('div');
-            detail.textContent = '新版网页数据已读取；搜索、签到、阅读、活动及授权均保持禁用。此显示不表示账号身份已验证。';
+            detail.textContent = '积分和等级来自最近一次成功读取的网页。当前身份未验证，任务及授权已禁用。请刷新 Rewards 仪表板后重试。';
             nodes.logBox.appendChild(detail);
         }
     }
@@ -438,18 +462,42 @@
             identityCheck = (async () => {
                 try {
                     const current = await readAccountScope();
+                    if (accountBlocked) throw new Error('登录会话已失效，请刷新页面');
                     if (accountScope && current !== accountScope) {
                         flightSnapshot = null;
                         throw new Error('微软登录身份已变化');
                     }
                     accountScope = current;
+                    if (identityRetrying) log('✓ 身份检查已恢复，当前账号已确认');
                 } catch (e) {
                     blockAccount(e.message);
                     throw e;
                 }
-            })().finally(() => { identityCheck = null; });
+            })().finally(() => {
+                identityRetrying = false;
+                identityCheck = null;
+            });
         }
         await identityCheck;
+        if (accountBlocked) throw new Error('登录会话已失效，请刷新页面');
+    }
+
+    function runBackgroundCheck(check) {
+        if (accountBlocked || state.isPaused) return;
+        check().catch(() => {});
+    }
+
+    async function waitForSearchPause(wait) {
+        state.isPaused = true;
+        try {
+            await wait(CONFIG.pause.duration);
+            if (!state.running) return;
+            log('⏳ 搜索等待结束，正在复查账号身份');
+            await waitWhilePaused();
+            if (state.running) log('▶️ 身份已确认，继续搜索...');
+        } finally {
+            state.isPaused = false;
+        }
     }
 
     function scopedKey(key) {
@@ -579,7 +627,6 @@
 
     // GM_xmlhttpRequest 封装
     async function gmRequest(options) {
-        await assertAccount();
         const retries = options.retries ?? 2;
         const retryDelay = options.retryDelay ?? 1000;
         let attempt = 0;
@@ -2036,17 +2083,35 @@ nodes.btnRead.onclick = runRead;
     nodes.btnPromo.onclick = runPromo;
 
     // 搜索模块：重构版（动态判定合并后的总搜索进度）
+    let searchLoopActive = false;
     const runSearch = async () => {
         if (state.running) {
             state.running = false;
             if (state.manualPaused) setManualPause(false, { silent: true });
-            nodes.btnSearch.textContent = '🔍 搜索';
             updateAllButton();
             return;
         }
+        if (searchLoopActive) return;
+        searchLoopActive = true;
         state.running = true;
         nodes.btnSearch.textContent = '⏹ 停止';
         updateAllButton();
+        try {
+            await executeSearchLoop();
+            if (!accountBlocked) saveProgress();
+        } catch (e) {
+            log(`⛔ 搜索已停止：${e.message}`);
+        } finally {
+            searchLoopActive = false;
+            state.running = false;
+            state.countdownStartTime = 0;
+            state.countdownDuration = 0;
+            nodes.btnSearch.textContent = '🔍 搜索';
+            updateAllButton();
+        }
+    };
+
+    async function executeSearchLoop() {
         await waitWhilePaused();
 
         // 搜索前先同步一次最新数据
@@ -2144,14 +2209,10 @@ nodes.btnRead.onclick = runRead;
             saveProgress();
 
             if (state.searchCount % CONFIG.pause.interval === 0) {
-                state.isPaused = true;
                 const pauseMinutes = CONFIG.pause.duration / 60000;
-                log(`⏸️ 已完成 ${state.searchCount} 次搜索，触发防风控暂停 ${pauseMinutes} 分钟...`);
-                state.pauseEndTime = Date.now() + CONFIG.pause.duration;
-                await preciseWait(CONFIG.pause.duration);
-                state.isPaused = false;
-                state.pauseEndTime = 0;
-                log(`▶️ 暂停结束，继续搜索...`);
+                const resumeTime = new Date(Date.now() + CONFIG.pause.duration).toLocaleTimeString();
+                log(`⏸️ 已完成 ${state.searchCount} 次搜索，暂停 ${pauseMinutes} 分钟，预计 ${resumeTime} 复查身份`);
+                await waitForSearchPause(preciseWait);
             }
         };
 
@@ -2196,12 +2257,7 @@ nodes.btnRead.onclick = runRead;
         } else {
             log('💻 今日搜索任务已全部完成');
         }
-
-        state.running = false;
-        nodes.btnSearch.textContent = '🔍 搜索';
-        updateAllButton();
-        saveProgress();
-    };
+    }
     nodes.btnSearch.onclick = runSearch;
 
     nodes.btnAll.onclick = async () => {
@@ -2300,16 +2356,14 @@ nodes.btnRead.onclick = runRead;
             log('⚠️ 当前时间 00:00-08:00，Rewards 每日任务可能尚未刷新');
             log('💡 建议北京时间 08:00 后运行脚本，避免任务进度显示异常');
         }
-        log('🌟 脚本就绪 v1.0.21');
+        if (!accountBlocked) log('🌟 脚本就绪 v1.0.24');
         await autoRunAll().catch(e => log(`❌ 自动执行出错: ${e.message}`));
     })();
 
-    setInterval(() => {
-        assertAccount().catch(() => {});
-    }, 15000);
+    setInterval(() => runBackgroundCheck(assertAccount), 15000);
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) assertAccount().catch(() => {});
+        if (!document.hidden) runBackgroundCheck(assertAccount);
     });
-    setInterval(updateData, 60000);
+    setInterval(() => runBackgroundCheck(updateData), 60000);
 
 })();

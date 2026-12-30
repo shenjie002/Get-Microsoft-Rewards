@@ -11,8 +11,11 @@ function harness(storage = new Map([['refresh_token', 'legacy-token'], ['Config.
     const element = () => ({ textContent: '', style: {}, disabled: false, classList: { remove: noop }, replaceChildren: noop, appendChild: noop });
     const nodes = Object.fromEntries(['logBox', 'panel', 'account', 'points', 'pc', 'read', 'signStatus', 'level', 'pcBar', 'readBar', 'valPromo', 'btnAll', 'btnSearch', 'btnSign', 'btnRead', 'btnPromo', 'btnAuthSave'].map(k => [k, element()]));
     const context = vm.createContext({ GM_registerMenuCommand: () => {}, GM_xmlhttpRequest: options => { options.onerror(); }, document: { createElement: element }, crypto: webcrypto, URL, TextEncoder, getCookies: async () => cookie, GM_getValue: (k, d) => storage.has(k) ? storage.get(k) : d, GM_setValue: (k, v) => storage.set(k, v), nodes, log: noop, state: { running: true, accessToken: 'old-token' }, dashboard: {} });
+    context.setTimeout = queueMicrotask;
     const section = source.slice(source.indexOf('    let accountScope = null;'), source.indexOf('    // ========== 进度保存/恢复'));
-    vm.runInContext(section + '\nglobalThis.api = { assertAccount, accountGet, accountSet, scopedKey, readAccountScope, dashboardIdentity, parseDashboard, pendingRequests };', context);
+    const requests = source.slice(source.indexOf('    // GM_xmlhttpRequest 封装'), source.indexOf('    // 获取热搜词（支持多源自动切换）'));
+    vm.runInContext(requests + '\nglobalThis.gmRequest = gmRequest;', context);
+    vm.runInContext(section + '\nglobalThis.api = { assertAccount, accountGet, accountSet, scopedKey, readAccountScope, dashboardIdentity, parseDashboard, pendingRequests, runBackgroundCheck, waitForSearchPause };', context);
     return { context, storage, nodes, api: context.api, cookie: value => { cookie = value; } };
 }
 
@@ -136,6 +139,111 @@ test('Flight photo identity is scoped, stable across query changes and stops on 
     assert.equal(h.api.scopedKey('refresh_token'), key);
     id = '00000000000000005555666677778888';
     await assert.rejects(h.api.assertAccount(), /身份已变化/);
+    assert.equal(h.nodes.btnAll.disabled, true);
+});
+
+test('Flight identity uses the canonical URL and a failed recheck stays read-only', async () => {
+    const h = harness();
+    const html = flightHtml([{
+        profilePictureUrl: 'https://storage.live.com/users/0x00000000000000001111222233334444/myprofile/expressionprofile/profilephoto:UserTile',
+        balance: 123, level: 2
+    }]);
+    let status = 200;
+    const delays = [];
+    h.context.setTimeout = (proceed, delay) => { delays.push(delay); queueMicrotask(proceed); };
+    h.context.GM_xmlhttpRequest = options => {
+        assert.equal(options.url, 'https://rewards.bing.com/dashboard');
+        assert.equal(options.headers['Cache-Control'], 'no-cache');
+        options.onload({ status, responseText: html });
+    };
+    await h.api.assertAccount();
+    status = 500;
+    await assert.rejects(h.api.assertAccount(), /身份检查 HTTP 500/);
+    assert.deepEqual(delays, [1000, 3000, 8000]);
+    assert.equal(h.nodes.points.textContent, '123');
+    assert.equal(h.nodes.btnAll.disabled, true);
+    assert.equal(h.nodes.btnAuthSave.disabled, true);
+    assert.equal(h.context.state.accessToken, null);
+    assert.throws(() => h.api.scopedKey('refresh_token'));
+});
+
+test('task requests wait for 5xx recovery and proceed only for the same Flight identity', async () => {
+    for (const switched of [false, true]) {
+        const h = harness();
+        const html = id => flightHtml([{
+            profilePictureUrl: `https://storage.live.com/users/0x0000000000000000${id}/myprofile/expressionprofile/profilephoto:UserTile`
+        }]);
+        const original = html('1111222233334444');
+        const recovered = switched ? html('5555666677778888') : original;
+        let identityRequests = 0;
+        let submissions = 0;
+        let resume;
+        h.context.setTimeout = retry => { resume = retry; };
+        h.context.GM_xmlhttpRequest = options => {
+            if (options.url === 'https://rewards.bing.com/dashboard') {
+                const attempt = ++identityRequests;
+                options.onload({ status: attempt === 2 ? 500 : 200, responseText: attempt === 1 ? original : recovered });
+            } else {
+                assert.equal(options.method, 'POST');
+                submissions++;
+                queueMicrotask(() => options.onload({ status: 200, responseText: 'ok' }));
+                return { abort() {} };
+            }
+        };
+        await h.api.assertAccount();
+        const scope = h.api.scopedKey('refresh_token');
+        const task = h.context.gmRequest({ method: 'POST', url: 'https://example.test/task' });
+        const concurrentCheck = h.api.assertAccount();
+        await new Promise(setImmediate);
+        assert.equal(submissions, 0);
+        assert.equal(identityRequests, 2);
+        resume();
+        if (switched) {
+            await Promise.all([assert.rejects(task, /身份已变化/), assert.rejects(concurrentCheck, /身份已变化/)]);
+            assert.equal(submissions, 0);
+            assert.equal(identityRequests, 3);
+        } else {
+            assert.equal(await task, 'ok');
+            await concurrentCheck;
+            assert.equal(submissions, 1);
+            assert.equal(identityRequests, 4); // 启动、500、复查恢复、任务响应复查
+            assert.equal(h.api.scopedKey('refresh_token'), scope);
+            assert.equal(h.nodes.btnAll.disabled, false);
+        }
+    }
+});
+
+test('scheduled checks skip the search pause and search resumes only after verification', async () => {
+    for (const stop of [false, true]) {
+        const h = harness();
+        const messages = [];
+        const events = [];
+        h.context.log = message => messages.push(message);
+        h.context.CONFIG = { pause: { duration: 900000 } };
+        h.context.waitWhilePaused = async () => { events.push('identity'); };
+        let finishWait;
+        const pause = h.api.waitForSearchPause(ms => {
+            assert.equal(ms, 900000);
+            return new Promise(resolve => { finishWait = resolve; });
+        });
+        const background = async () => { events.push('background'); };
+        h.api.runBackgroundCheck(background);
+        assert.deepEqual(events, []);
+        if (stop) h.context.state.running = false;
+        finishWait();
+        await pause;
+        assert.deepEqual(events, stop ? [] : ['identity']);
+        assert.equal(messages.some(message => message.includes('继续搜索')), !stop);
+        assert.equal(h.context.state.isPaused, false);
+        h.api.runBackgroundCheck(background);
+        assert.equal(events.at(-1), 'background');
+    }
+});
+
+test('persistent dashboard 5xx does not fall back to a cookie at startup', async () => {
+    const h = harness();
+    h.context.GM_xmlhttpRequest = options => options.onload({ status: 503 });
+    await assert.rejects(h.api.assertAccount(), /身份检查 HTTP 503/);
     assert.equal(h.nodes.btnAll.disabled, true);
 });
 
